@@ -54,7 +54,7 @@ export const DEFAULTS: Settings = {
   depositFrom: 9,
   depositPerHead: 10,
   depositHours: 48,
-  sittingDays: [5, 6],
+  sittingDays: [], // off: the owner keeps 19:00 and 19:30 on sale every night
   sittingTimes: ["18:00", "20:00"],
   // A starting layout for 40 seats: replace it with the real tables in Settings.
   tables: [
