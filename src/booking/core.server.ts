@@ -381,7 +381,13 @@ function timesFor(s: Settings, date: string, guests: number, rules: DayRules, bo
   const cutoff = date === now.date ? now.mins + s.minNotice : -1;
   return s.services.map((sv) => ({
     name: sv.name,
-    times: sv.times.map((t) => ({ time: t, ok: toMins(t) >= cutoff && checkSlot(s, bookings, rules.limits, t, guests).ok })),
+    times: sv.times.map((t) => {
+      const open = toMins(t) >= cutoff;
+      const ok = open && checkSlot(s, bookings, rules.limits, t, guests).ok;
+      // Turned off on the tablet ("blocked online"): the website still shows it and asks the guest to call.
+      const call = open && !ok && rules.limits.get(t) === 0;
+      return { time: t, ok, call };
+    }),
   }));
 }
 
@@ -453,7 +459,7 @@ export async function publicCalendar(db: DB, guestsIn: unknown) {
     }
     const rules: DayRules = { closed: false, override: null, note: "", limits: lim.get(d) ?? new Map() };
     const svc = timesFor(s, d, guests, rules, byDate.get(d) ?? []);
-    if (!svc.some((x) => x.times.some((t) => t.ok))) body.days[d] = "full";
+    if (!svc.some((x) => x.times.some((t) => t.ok || t.call))) body.days[d] = "full";
   }
   return { status: 200, body };
 }
