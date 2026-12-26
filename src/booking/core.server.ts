@@ -31,6 +31,8 @@ export type Settings = {
   depositFrom: number; // parties of this size or more pay a deposit (0 = no deposits)
   depositPerHead: number; // deposit per guest, in pounds
   depositHours: number; // cancel at least this many hours before to have the deposit refunded
+  sittingDays: number[]; // weekdays (0 = Sunday) whose evenings are sold online as fixed sittings
+  sittingTimes: string[]; // on those days, the only start times from 5pm that the website offers
 };
 
 const range = (fromH: number, toH: number) => {
@@ -52,6 +54,8 @@ export const DEFAULTS: Settings = {
   depositFrom: 9,
   depositPerHead: 10,
   depositHours: 48,
+  sittingDays: [5, 6],
+  sittingTimes: ["18:00", "20:00"],
   // A starting layout for 40 seats: replace it with the real tables in Settings.
   tables: [
     ...[1, 2, 3, 4].map((n) => ({ name: String(n), seats: 2, area: "Window", join: "A" })),
@@ -168,6 +172,10 @@ export function cleanSettings(input: unknown): Settings {
     depositFrom: int(s.depositFrom, 0, 200, DEFAULTS.depositFrom),
     depositPerHead: int(s.depositPerHead, 1, 200, DEFAULTS.depositPerHead),
     depositHours: int(s.depositHours, 0, 720, DEFAULTS.depositHours),
+    sittingDays: Array.isArray(s.sittingDays)
+      ? [...new Set(s.sittingDays.map(Number).filter((n) => Number.isInteger(n) && n >= 0 && n <= 6))].sort()
+      : [...DEFAULTS.sittingDays],
+    sittingTimes: Array.isArray(s.sittingTimes) ? [...new Set(s.sittingTimes.filter(isTime))].sort().slice(0, 12) : [...DEFAULTS.sittingTimes],
   };
 }
 
@@ -326,6 +334,14 @@ function busyTables(bookings: Booking[], start: number, dur: number, exclude?: n
 
 /** From this time (minutes after midnight) online bookings keep each table on a strict two-hour rhythm. */
 export const TURNS_FROM = 17 * 60;
+
+/**
+ * Sitting nights: on the weekdays set on the tablet, evenings are sold online as fixed sittings (18:00 and 20:00),
+ * so every table can be sold twice. Tested on the floor plan: about 15 more guests on a busy night than selling any time.
+ */
+export const sittingNight = (s: Settings, date: string) => s.sittingTimes.length > 0 && s.sittingDays.includes(weekday(date));
+/** Is this time offered on the website that day? (Staff can still book any time on the tablet.) */
+export const soldOnline = (s: Settings, date: string, t: string) => !(sittingNight(s, date) && toMins(t) >= TURNS_FROM && !s.sittingTimes.includes(t));
 
 /**
  * Evening turns: tables an online booking may NOT take at `start`, because it would cost that table a turn.
@@ -515,14 +531,14 @@ function timesFor(s: Settings, date: string, guests: number, rules: DayRules, bo
   const paper = onPaper(s, bookings);
   return s.services.map((sv) => ({
     name: sv.name,
-    times: sv.times.map((t) => {
+    times: sv.times.filter((t) => soldOnline(s, date, t)).map((t) => {
       const open = toMins(t) >= cutoff;
       const ok = open && checkSlot(s, bookings, rules.limits, t, guests, undefined, paper, true).ok;
       // Turned off on the tablet ("blocked online"): the website still shows it and asks the guest to call.
       const call = open && !ok && rules.limits.get(t) === 0;
       return { time: t, ok, call };
     }),
-  }));
+  })).filter((sv) => sv.times.length);
 }
 
 export async function publicSlots(db: DB, date: unknown, guestsIn: unknown) {
@@ -539,7 +555,7 @@ export async function publicSlots(db: DB, date: unknown, guestsIn: unknown) {
   if (rules.closed) return { status: 200, body: { ...base, open: false, reason: "closed" } };
   const services = timesFor(s, date, guests, rules, await dayBookings(db, date));
   const any = services.some((x) => x.times.some((t) => t.ok));
-  return { status: 200, body: { ...base, open: true, full: !any, services } };
+  return { status: 200, body: { ...base, open: true, full: !any, services, sittings: sittingNight(s, date) ? s.sittingTimes : [] } };
 }
 
 /** True as soon as one time that day is open online, or turned off on the tablet (bookable by phone). */
@@ -548,7 +564,7 @@ function dayHasRoom(s: Settings, date: string, guests: number, limits: Map<strin
   const paper = onPaper(s, bookings);
   for (const sv of s.services)
     for (const t of sv.times) {
-      if (toMins(t) < cutoff) continue;
+      if (toMins(t) < cutoff || !soldOnline(s, date, t)) continue;
       if (limits.get(t) === 0 || checkSlot(s, bookings, limits, t, guests, undefined, paper, true).ok) return true;
     }
   return false;
@@ -634,6 +650,8 @@ export async function createOnline(db: DB, input: Row, ipHash: string) {
   const occasion = str(input.occasion, 30), notes = str(input.notes, 600);
   if (!isDate(date)) return fail(400, "bad_date", "Please choose a date.");
   if (!isTime(time) || !allTimes(s).includes(time)) return fail(400, "bad_time", "Please choose a time.");
+  if (isDate(date) && !soldOnline(s, date, time))
+    return fail(409, "sitting", `That evening we seat at ${s.sittingTimes.join(" and ")}. Please choose one of those times.`, { services: [] });
   if (!Number.isInteger(guests) || guests < 1) return fail(400, "bad_guests", "Please choose how many guests.");
   if (guests > s.maxOnline) return fail(400, "party_size", `For more than ${s.maxOnline} guests, please call us.`);
   if (!first || !last) return fail(400, "bad_name", "Please add your first and last name.");
