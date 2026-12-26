@@ -43,7 +43,7 @@ export const DEFAULTS: Settings = {
   online: true,
   slotCovers: 12,
   capacity: 40,
-  duration: 90,
+  duration: 120,
   maxOnline: 8,
   daysAhead: 120,
   minNotice: 60,
@@ -171,7 +171,39 @@ export function cleanSettings(input: unknown): Settings {
   };
 }
 
+// One-off setup asked for by the owner on 26 Dec 2026, applied once to the saved settings:
+//  - every table is held for two hours
+//  - bench table 10 joins the other bench tables (7, 8, 9: group C); window table 11 stands alone, so only 12 and 14 join as the red pair
+//  - "Seats in the restaurant" matches the tables
+//  - the most guests starting in one time slot is lifted to the seat count (the kitchen can take it), so free tables decide
+// Each change is made only if the value is still the old one. The tablet can change any of it afterwards.
+const SETUP_MARK = "setup_2026_12_26";
+let setupChecked = false;
+export async function applySetup(db: DB) {
+  if (setupChecked) return;
+  const done = await db.prepare("SELECT 1 AS x FROM settings WHERE key = ?1").bind(SETUP_MARK).first();
+  if (!done) {
+    const row = await db.prepare("SELECT value FROM settings WHERE key = 'booking'").first<{ value: string }>();
+    let saved: Record<string, unknown> = {};
+    try {
+      saved = row ? JSON.parse(row.value) : {};
+    } catch {}
+    const next = cleanSettings({ ...DEFAULTS, ...saved, duration: 120 });
+    next.tables = next.tables.map((t) =>
+      t.name === "10" && t.join === "D" ? { ...t, join: "C" } : t.name === "11" && t.join === "E" ? { ...t, join: "" } : t,
+    );
+    if (next.tables.length) {
+      next.capacity = next.tables.reduce((n, t) => n + t.seats, 0);
+      next.slotCovers = Math.max(next.slotCovers, next.capacity);
+    }
+    await saveSettings(db, next);
+    await db.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES (?1, ?2)").bind(SETUP_MARK, new Date().toISOString()).run();
+  }
+  setupChecked = true;
+}
+
 export async function getSettings(db: DB): Promise<Settings> {
+  await applySetup(db);
   const row = await db.prepare("SELECT value FROM settings WHERE key = 'booking'").first<{ value: string }>();
   if (!row) return cleanSettings(DEFAULTS);
   try {
@@ -245,10 +277,14 @@ function heldAt(bookings: Booking[], p: number, exclude?: number) {
   return n;
 }
 
-export type Check = { ok: boolean; reason?: "slot" | "seats"; covers: number; limit: number; peak: number; capacity: number };
+export type Check = { ok: boolean; reason?: "slot" | "seats" | "tables"; covers: number; limit: number; peak: number; capacity: number };
 
-/** Can `guests` more people start at `time`? Uses both the per-slot limit and the seat count. */
-export function checkSlot(s: Settings, bookings: Booking[], limits: Map<string, number>, time: string, guests: number, exclude?: number): Check {
+/**
+ * Can `guests` more people start at `time`? Checks the per-slot limit, the seat count and, when the floor plan is set,
+ * that a real table (or tables from one join group) is free for the whole table time.
+ * `paper` is the day's bookings with tables pencilled in (see onPaper); pass it when checking many times on one day.
+ */
+export function checkSlot(s: Settings, bookings: Booking[], limits: Map<string, number>, time: string, guests: number, exclude?: number, paper?: Booking[]): Check {
   const T = toMins(time);
   let covers = 0;
   for (const b of bookings) if (b.id !== exclude && b.time === time && COUNTS_COVERS.has(b.status)) covers += b.guests;
@@ -260,6 +296,8 @@ export function checkSlot(s: Settings, bookings: Booking[], limits: Map<string, 
   const out: Check = { ok: true, covers, limit, peak, capacity: s.capacity };
   if (covers + guests > limit) Object.assign(out, { ok: false, reason: "slot" });
   else if (peak + guests > s.capacity) Object.assign(out, { ok: false, reason: "seats" });
+  else if (guests > 0 && s.tables.length && !tableFree(s, paper ?? onPaper(s, bookings, exclude), time, guests))
+    Object.assign(out, { ok: false, reason: "tables" });
   return out;
 }
 
@@ -287,16 +325,49 @@ function busyTables(bookings: Booking[], start: number, dur: number, exclude?: n
 }
 
 /**
+ * Packing: how each table sits against its own bookings for a party starting at `start`.
+ * "touch": this booking would sit back to back with another one (the table turns with no gap).
+ * "strand": it would leave a gap on that table shorter than a table time, which nobody could book.
+ * Tables are never refused for this; it only decides which free table a booking gets.
+ */
+function packFit(bookings: Booking[], start: number, dur: number, exclude?: number) {
+  const ranges = new Map<string, { a: number; z: number }[]>();
+  for (const b of bookings) {
+    if (b.id === exclude || !HOLDS_SEATS.has(b.status) || !b.table_no) continue;
+    for (const t of splitTables(b.table_no)) {
+      const k = lc(t);
+      if (!ranges.has(k)) ranges.set(k, []);
+      ranges.get(k)!.push({ a: b.mins, z: b.mins + b.duration });
+    }
+  }
+  const touch = new Set<string>(), strand = new Set<string>();
+  for (const [k, list] of ranges) {
+    const before = list.filter((r) => r.z <= start).sort((x, y) => y.z - x.z)[0];
+    const after = list.filter((r) => r.a >= start + dur).sort((x, y) => x.a - y.a)[0];
+    const gb = before ? start - before.z : -1, ga = after ? after.a - start - dur : -1;
+    if (gb === 0 || ga === 0) touch.add(k);
+    else if ((gb > 0 && gb < dur) || (ga > 0 && ga < dur)) strand.add(k);
+  }
+  return { touch, strand };
+}
+
+/**
  * The best free table for a party, or tables from one join group pushed together.
- * Smallest fit first, then fewest seats left empty, then fewest tables, then tables next to each other in the list.
+ * Smallest fit first; then tables that turn back to back, then tables that leave no unsellable gap;
+ * then fewest seats left empty, fewest tables, and tables next to each other in the list.
  * Returns "" when nothing on the floor fits; the booking still stands and staff seat it by hand.
  */
 export function pickTables(s: Settings, bookings: Booking[], time: string, guests: number, duration: number, exclude?: number): string {
   if (!s.tables.length) return "";
-  const busy = busyTables(bookings, toMins(time), duration, exclude);
+  const T = toMins(time);
+  const busy = busyTables(bookings, T, duration, exclude);
+  const pk = packFit(bookings, T, duration, exclude);
   const order = new Map(s.tables.map((t, i) => [lc(t.name), i]));
   const free = s.tables.filter((t) => !busy.has(lc(t.name)));
-  const single = free.filter((t) => t.seats >= guests).sort((a, b) => a.seats - b.seats || order.get(lc(a.name))! - order.get(lc(b.name))!)[0];
+  const away = (t: Table) => (pk.touch.has(lc(t.name)) ? 0 : pk.strand.has(lc(t.name)) ? 2 : 1);
+  const single = free
+    .filter((t) => t.seats >= guests)
+    .sort((a, b) => a.seats - b.seats || away(a) - away(b) || order.get(lc(a.name))! - order.get(lc(b.name))!)[0];
   if (single) return single.name;
   const groups = new Map<string, Table[]>();
   for (const t of free) if (t.join) groups.set(t.join, [...(groups.get(t.join) ?? []), t]);
@@ -306,7 +377,7 @@ export function pickTables(s: Settings, bookings: Booking[], time: string, guest
     const walk = (from: number, picked: Table[], seats: number) => {
       if (picked.length >= 2 && seats >= guests) {
         const idx = picked.map((t) => order.get(lc(t.name))!);
-        const score = (seats - guests) * 100 + picked.length * 10 + (Math.max(...idx) - Math.min(...idx) - (picked.length - 1));
+        const score = (seats - guests) * 1000 + picked.reduce((n, t) => n + away(t), 0) * 100 + picked.length * 10 + (Math.max(...idx) - Math.min(...idx) - (picked.length - 1));
         if (!best || score < best.score) best = { tables: [...picked], score };
         return;
       }
@@ -320,6 +391,32 @@ export function pickTables(s: Settings, bookings: Booking[], time: string, guest
     .sort((a, b) => order.get(lc(a.name))! - order.get(lc(b.name))!)
     .map((t) => t.name)
     .join("+");
+}
+
+/**
+ * The day's bookings that still hold seats, with a table pencilled in for any booking that has none yet
+ * (earliest first), so unseated bookings still take up the floor when we look for a free table.
+ */
+export function onPaper(s: Settings, bookings: Booking[], exclude?: number): Booking[] {
+  const live = bookings.filter((b) => b.id !== exclude && HOLDS_SEATS.has(b.status));
+  if (!s.tables.length || live.every((b) => b.table_no)) return live;
+  const out = live.filter((b) => b.table_no);
+  for (const b of live.filter((x) => !x.table_no).sort((a, c) => a.mins - c.mins || a.id - c.id))
+    out.push({ ...b, table_no: pickTables(s, out, b.time, b.guests, b.duration) });
+  return out;
+}
+
+// The answer depends only on which tables are taken and the party size, so work each layout out once per request.
+const fitCache = new WeakMap<Settings, Map<string, boolean>>();
+/** Is a table (or pushed-together tables) free for `guests` for the whole table time from `time`? */
+function tableFree(s: Settings, paper: Booking[], time: string, guests: number): boolean {
+  const busy = busyTables(paper, toMins(time), s.duration);
+  const key = `${guests}|${[...busy].sort().join(",")}`;
+  let memo = fitCache.get(s);
+  if (!memo) fitCache.set(s, (memo = new Map()));
+  let fits = memo.get(key);
+  if (fits === undefined) memo.set(key, (fits = pickTables(s, paper, time, guests, s.duration) !== ""));
+  return fits;
 }
 
 /** Tables shared at the same time by two bookings that still hold seats, keyed by booking id. */
@@ -343,7 +440,7 @@ export async function autoTable(db: DB, id: number): Promise<string> {
   const b = await db.prepare(`SELECT ${PUBLIC_COLS} FROM bookings WHERE id = ?1`).bind(id).first<Booking>();
   if (!b || b.table_no || !HOLDS_SEATS.has(b.status)) return b?.table_no ?? "";
   const s = await getSettings(db);
-  const pick = pickTables(s, await dayBookings(db, b.date), b.time, b.guests, b.duration, b.id);
+  const pick = pickTables(s, onPaper(s, await dayBookings(db, b.date), b.id), b.time, b.guests, b.duration, b.id);
   if (pick) await db.prepare("UPDATE bookings SET table_no = ?2, updated_at = ?3 WHERE id = ?1 AND table_no = ''").bind(id, pick, stamp()).run();
   return pick;
 }
@@ -379,11 +476,12 @@ function windowFor(s: Settings) {
 function timesFor(s: Settings, date: string, guests: number, rules: DayRules, bookings: Booking[]) {
   const { now } = windowFor(s);
   const cutoff = date === now.date ? now.mins + s.minNotice : -1;
+  const paper = onPaper(s, bookings);
   return s.services.map((sv) => ({
     name: sv.name,
     times: sv.times.map((t) => {
       const open = toMins(t) >= cutoff;
-      const ok = open && checkSlot(s, bookings, rules.limits, t, guests).ok;
+      const ok = open && checkSlot(s, bookings, rules.limits, t, guests, undefined, paper).ok;
       // Turned off on the tablet ("blocked online"): the website still shows it and asks the guest to call.
       const call = open && !ok && rules.limits.get(t) === 0;
       return { time: t, ok, call };
@@ -408,6 +506,18 @@ export async function publicSlots(db: DB, date: unknown, guestsIn: unknown) {
   return { status: 200, body: { ...base, open: true, full: !any, services } };
 }
 
+/** True as soon as one time that day is open online, or turned off on the tablet (bookable by phone). */
+function dayHasRoom(s: Settings, date: string, guests: number, limits: Map<string, number>, bookings: Booking[], now: { date: string; mins: number }) {
+  const cutoff = date === now.date ? now.mins + s.minNotice : -1;
+  const paper = onPaper(s, bookings);
+  for (const sv of s.services)
+    for (const t of sv.times) {
+      if (toMins(t) < cutoff) continue;
+      if (limits.get(t) === 0 || checkSlot(s, bookings, limits, t, guests, undefined, paper).ok) return true;
+    }
+  return false;
+}
+
 /** Booking rules plus every date in the booking window that is closed or full for this party size. */
 export async function publicCalendar(db: DB, guestsIn: unknown) {
   const s = await getSettings(db);
@@ -426,6 +536,7 @@ export async function publicCalendar(db: DB, guestsIn: unknown) {
     depositHours: s.depositHours,
     daysAhead: s.daysAhead,
     minNotice: s.minNotice,
+    duration: s.duration,
     closedWeekdays: s.closedWeekdays,
     services: s.services,
     days: {} as Record<string, "closed" | "full">,
@@ -457,9 +568,8 @@ export async function publicCalendar(db: DB, guestsIn: unknown) {
       body.days[d] = "closed";
       continue;
     }
-    const rules: DayRules = { closed: false, override: null, note: "", limits: lim.get(d) ?? new Map() };
-    const svc = timesFor(s, d, guests, rules, byDate.get(d) ?? []);
-    if (!svc.some((x) => x.times.some((t) => t.ok || t.call))) body.days[d] = "full";
+    const limits = lim.get(d) ?? new Map<string, number>();
+    if (!dayHasRoom(s, d, guests, limits, byDate.get(d) ?? [], now)) body.days[d] = "full";
   }
   return { status: 200, body };
 }
@@ -514,6 +624,12 @@ export async function createOnline(db: DB, input: Row, ipHash: string) {
     if ((n?.n ?? 0) >= 6) return fail(429, "too_many", "Too many bookings from this connection. Please call us.");
   }
 
+  if (s.tables.length) {
+    const day = await dayBookings(db, date);
+    if (!pickTables(s, onPaper(s, day), time, guests, s.duration))
+      return fail(409, "full", "Sorry, that time has just been taken. Please pick another.", { services: timesFor(s, date, guests, rules, day) });
+  }
+
   const limit = rules.limits.get(time) ?? s.slotCovers;
   const T = toMins(time), at = stamp();
   // One statement, so the limit check and the insert cannot be split by another booking.
@@ -543,7 +659,7 @@ export async function createOnline(db: DB, input: Row, ipHash: string) {
       const id = Number(r.meta.last_row_id);
       if (id) await autoTable(db, id).catch(() => "");
       const deposit = depositPence(s, guests);
-      return { status: 200, body: { ok: true, booking: { id, ref, date, time, guests, first }, ...(deposit ? { deposit } : {}) } };
+      return { status: 200, body: { ok: true, booking: { id, ref, date, time, guests, first, duration: s.duration }, ...(deposit ? { deposit } : {}) } };
     } catch (e) {
       if (!/UNIQUE/i.test(String(e))) throw e;
     }
@@ -682,7 +798,9 @@ export async function staffSearch(db: DB, q: string) {
 function overMessage(c: Check) {
   return c.reason === "slot"
     ? `That slot already has ${c.covers} of ${c.limit} covers.`
-    : `The restaurant would be over its ${c.capacity} seats at that time.`;
+    : c.reason === "tables"
+      ? `No table that fits this party is free for the full table time from then.`
+      : `The restaurant would be over its ${c.capacity} seats at that time.`;
 }
 
 export async function staffCreate(db: DB, input: Row) {

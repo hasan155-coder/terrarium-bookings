@@ -61,7 +61,7 @@ async function book(request: Request, env: Env): Promise<Response> {
   const raw = await request.clone().text();
   const res = await handlePublic(request, env.DB);
   if (res.status !== 200) return res;
-  const body = (await res.clone().json()) as { ok?: boolean; duplicate?: boolean; deposit?: number; booking?: { id: number; ref: string; guests: number } };
+  const body = (await res.clone().json()) as { ok?: boolean; duplicate?: boolean; deposit?: number; booking?: { id: number; ref: string; guests: number; duration?: number } };
   if (!body.ok || !body.booking) return res;
   const held = await env.DB.prepare("SELECT amount, status FROM deposits WHERE booking_id = ?1").bind(body.booking.id).first<{ amount: number; status: string }>();
   if (body.deposit || held?.status === "due") {
@@ -80,7 +80,7 @@ async function book(request: Request, env: Env): Promise<Response> {
     input = JSON.parse(raw);
   } catch {}
   const link = await cancelUrl(env, env.DB, body.booking.ref, input.email).catch(() => "");
-  const emailed = await sendBookingEmails(env, input, body.booking.ref, link).catch(() => false);
+  const emailed = await sendBookingEmails(env, { ...input, duration: body.booking.duration }, body.booking.ref, link).catch(() => false);
   return new Response(JSON.stringify({ ...body, emailed }), { status: 200, headers: res.headers });
 }
 

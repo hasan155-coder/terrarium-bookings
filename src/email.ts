@@ -23,6 +23,7 @@ export type Booked = {
   occasion: string;
   notes: string;
   newsletter: boolean;
+  duration?: number; // minutes the table is held (two hours unless the tablet says otherwise)
 };
 
 const PLACE = {
@@ -60,7 +61,7 @@ const icsStamp = (d: Date) => d.toISOString().replace(/[-:]/g, "").replace(/\.\d
 const icsText = (s: string) => s.replace(/\\/g, "\\\\").replace(/([,;])/g, "\\$1").replace(/\n/g, "\\n");
 
 export function calendarFile(b: Booked, now = new Date()) {
-  const start = londonToUtc(b.date, b.time), end = new Date(start.getTime() + 2 * 3600_000);
+  const start = londonToUtc(b.date, b.time), end = new Date(start.getTime() + heldMins(b) * 60_000);
   return [
     "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Terrarium Bistro//Bookings//EN", "CALSCALE:GREGORIAN", "METHOD:PUBLISH",
     "BEGIN:VEVENT",
@@ -75,15 +76,59 @@ export function calendarFile(b: Booked, now = new Date()) {
   ].join("\r\n");
 }
 
+const addDay = (date: string) => {
+  const t = new Date(date + "T12:00:00Z");
+  t.setUTCDate(t.getUTCDate() + 1);
+  return t.toISOString().slice(0, 10);
+};
 function googleCalendarLink(b: Booked) {
-  const d = b.date.replace(/-/g, ""), [h, m] = b.time.split(":").map(Number);
-  const st = `${d}T${String(h).padStart(2, "0")}${String(m).padStart(2, "0")}00`;
-  const en = `${d}T${String(h + 2).padStart(2, "0")}${String(m).padStart(2, "0")}00`;
+  const d = b.date.replace(/-/g, ""), st = `${d}T${b.time.replace(":", "")}00`;
+  const end = heldUntil(b.time, heldMins(b));
+  const endDay = end < b.time ? addDay(b.date).replace(/-/g, "") : d;
+  const en = `${endDay}T${end.replace(":", "")}00`;
   return `https://calendar.google.com/calendar/render?action=TEMPLATE&text=${encodeURIComponent("Table at Terrarium Bistro")}&dates=${st}/${en}&ctz=Europe/London&details=${encodeURIComponent(`Table for ${b.guests}. Reference ${b.ref}. To change your booking call ${PLACE.phone}.`)}&location=${encodeURIComponent(`${PLACE.name}, ${PLACE.address}`)}`;
 }
 
 const SERIF = "'Cormorant Garamond',Georgia,'Times New Roman',serif";
 const SANS = "Helvetica,Arial,sans-serif";
+
+/* ----------------------------------------------------------- table time */
+
+const heldMins = (b: Booked) => (b.duration && b.duration > 0 ? b.duration : 120);
+/** "two hours", "two and a half hours", "1 hour 45 minutes" */
+export function hoursWords(mins: number) {
+  const named: Record<number, string> = { 60: "one hour", 90: "one and a half hours", 120: "two hours", 150: "two and a half hours", 180: "three hours", 210: "three and a half hours", 240: "four hours" };
+  if (named[mins]) return named[mins];
+  const h = Math.floor(mins / 60), m = mins % 60;
+  return [h ? `${h} hour${h === 1 ? "" : "s"}` : "", m ? `${m} minutes` : ""].filter(Boolean).join(" ");
+}
+/** The time the table is held until, e.g. 19:30 + 120 = "21:30". */
+export function heldUntil(time: string, mins: number) {
+  const [h, m] = time.split(":").map(Number);
+  const t = (h * 60 + m + mins) % 1440;
+  return `${String(Math.floor(t / 60)).padStart(2, "0")}:${String(t % 60).padStart(2, "0")}`;
+}
+const tableTimeSentence = (b: Booked) =>
+  `Your table is reserved for ${hoursWords(heldMins(b))} from the time of your booking. Should you wish to stay longer, kindly call the restaurant on ${PLACE.phone} and we will be pleased to extend your reservation wherever possible.`;
+
+/** The formal, can't-miss notice that the table is held for a set time. */
+function tableTimeBlock(b: Booked) {
+  const words = hoursWords(heldMins(b));
+  return `<tr><td style="padding:4px 36px 10px">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#2a251c;border:2px solid #c9a66b;border-radius:4px">
+<tr><td style="padding:4px"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border:1px solid #6b5733;border-radius:2px">
+<tr><td align="center" style="padding:26px 22px 24px">
+<p style="margin:0 0 14px;font:700 11px/1 ${SANS};letter-spacing:4px;text-transform:uppercase;color:#c9a66b">Please note</p>
+<p style="margin:0;font:400 31px/1.12 ${SERIF};color:#efe6d4">Your table is reserved<br>for <i style="color:#ecd49c">${esc(words)}</i></p>
+<p style="margin:16px 0 0;font:700 19px/1.3 ${SANS};letter-spacing:2px;color:#ecd49c">${esc(b.time)} &ndash; ${esc(heldUntil(b.time, heldMins(b)))}</p>
+<p style="margin:18px 0 0;font:15px/1.65 ${SANS};color:#d6ccb7">Your table is reserved for ${esc(words)} from the time of your booking. Should you wish to stay longer, kindly call the restaurant on <a href="tel:${PLACE.phoneIntl}" style="color:#ecd49c;font-weight:700;text-decoration:none;white-space:nowrap">${PLACE.phone}</a> and we will be pleased to extend your reservation wherever possible.</p>
+</td></tr></table></td></tr></table>
+</td></tr>`;
+}
+const tableTimeText = (b: Booked) => [
+  `PLEASE NOTE: YOUR TABLE IS RESERVED FOR ${hoursWords(heldMins(b)).toUpperCase()} (${b.time} to ${heldUntil(b.time, heldMins(b))}).`,
+  tableTimeSentence(b),
+];
 
 function row(label: string, value: string, gold = false) {
   return `<tr><td style="padding:10px 0;border-top:1px solid #35312a;font:600 11px/1.4 ${SANS};letter-spacing:2px;text-transform:uppercase;color:#8e8573;width:120px;vertical-align:top">${label}</td>
@@ -100,7 +145,7 @@ export const depositRule = (hours: number) =>
 export function guestEmail(b: Booked, site = "", cancelUrl = "", deposit?: DepositNote) {
   const rows = [
     row("Date", esc(longDate(b.date))),
-    row("Time", esc(b.time)),
+    row("Time", esc(`${b.time} to ${heldUntil(b.time, heldMins(b))}`)),
     row("Guests", String(b.guests)),
     row("Name", esc(`${b.first} ${b.last}`)),
     b.occasion && b.occasion !== "None" ? row("Occasion", esc(b.occasion)) : "",
@@ -110,13 +155,16 @@ export function guestEmail(b: Booked, site = "", cancelUrl = "", deposit?: Depos
   ].join("");
   const html = `<!doctype html><html lang="en-GB"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark light"><title>Your table is confirmed</title></head>
 <body style="margin:0;padding:0;background:#181713">
-<div style="display:none;max-height:0;overflow:hidden;color:#181713">${esc(`Table for ${b.guests} on ${longDate(b.date)} at ${b.time}. Reference ${b.ref}.`)}</div>
+<div style="display:none;max-height:0;overflow:hidden;color:#181713">${esc(`Table for ${b.guests} on ${longDate(b.date)} at ${b.time}, reserved for ${hoursWords(heldMins(b))}. Reference ${b.ref}.`)}</div>
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#181713"><tr><td align="center" style="padding:32px 16px">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:560px;background:#1f1d19;border:1px solid #4a3f2c;border-radius:6px">
 <tr><td style="padding:36px 36px 8px">
 <p style="margin:0 0 28px;font:600 11px/1 ${SANS};letter-spacing:4px;text-transform:uppercase;color:#c9a66b">Terrarium Bistro &middot; Tarporley</p>
 <h1 style="margin:0;font:400 40px/1.08 ${SERIF};color:#efe6d4">Your table is <i style="color:#c9a66b">confirmed.</i></h1>
-<p style="margin:18px 0 26px;font:15px/1.6 ${SANS};color:#c8bea9">Thank you, ${esc(b.first)}. We have your table ready and look forward to welcoming you.</p>
+<p style="margin:18px 0 22px;font:15px/1.6 ${SANS};color:#c8bea9">Thank you, ${esc(b.first)}. We have your table ready and look forward to welcoming you.</p>
+</td></tr>
+${tableTimeBlock(b)}
+<tr><td style="padding:16px 36px 8px">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0">${rows}</table>
 </td></tr>
 <tr><td style="padding:22px 36px 6px">
@@ -133,7 +181,8 @@ ${deposit ? `<p style="margin:0 0 14px;font:14px/1.6 ${SANS};color:#c8bea9">Than
   const text = [
     `Your table at Terrarium Bistro is confirmed.`, ``,
     `Thank you, ${b.first}.`, ``,
-    `Date: ${longDate(b.date)}`, `Time: ${b.time}`, `Guests: ${b.guests}`, `Name: ${b.first} ${b.last}`,
+    ...tableTimeText(b), ``,
+    `Date: ${longDate(b.date)}`, `Time: ${b.time} to ${heldUntil(b.time, heldMins(b))}`, `Guests: ${b.guests}`, `Name: ${b.first} ${b.last}`,
     ...(b.occasion && b.occasion !== "None" ? [`Occasion: ${b.occasion}`] : []),
     ...(b.notes ? [`Your notes: ${b.notes}`] : []),
     ...(deposit ? [`Deposit paid: ${money(deposit.pence)}. ${depositRule(deposit.hours)}`] : []),
@@ -162,7 +211,10 @@ export function reminderEmail(b: Booked, cancelUrl = "", site = "") {
 <tr><td style="padding:36px 36px 8px">
 <p style="margin:0 0 28px;font:600 11px/1 ${SANS};letter-spacing:4px;text-transform:uppercase;color:#c9a66b">Terrarium Bistro &middot; Tarporley</p>
 <h1 style="margin:0;font:400 40px/1.08 ${SERIF};color:#efe6d4">See you <i style="color:#c9a66b">tomorrow.</i></h1>
-<p style="margin:18px 0 26px;font:15px/1.6 ${SANS};color:#c8bea9">A quick reminder of your table, ${esc(b.first)}. We are looking forward to looking after you.</p>
+<p style="margin:18px 0 22px;font:15px/1.6 ${SANS};color:#c8bea9">A quick reminder of your table, ${esc(b.first)}. We are looking forward to looking after you.</p>
+</td></tr>
+${tableTimeBlock(b)}
+<tr><td style="padding:16px 36px 8px">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0">${rows}</table>
 </td></tr>
 <tr><td style="padding:22px 36px 6px">
@@ -178,6 +230,7 @@ ${cancelUrl ? `<a href="${esc(cancelUrl)}" style="display:inline-block;margin:0 
   const text = [
     `See you tomorrow at Terrarium Bistro.`, ``,
     `A quick reminder of your table, ${b.first}.`, ``,
+    ...tableTimeText(b), ``,
     `Date: ${longDate(b.date)}`, `Time: ${b.time}`, `Guests: ${b.guests}`, `Reference: ${b.ref}`, ``,
     `Directions: ${PLACE.maps}`,
     ...(cancelUrl ? [`Can't make it? Cancel here: ${cancelUrl}`] : []),
@@ -206,6 +259,7 @@ ${depositLine ? `<p style="margin:18px 0 0;padding:12px 14px;border:1px solid #a
 export function restaurantEmail(b: Booked, staffUrl = "", deposit?: DepositNote) {
   const rows = [
     row("When", esc(`${longDate(b.date)} at ${b.time}`)),
+    row("Table held", esc(`${b.time} to ${heldUntil(b.time, heldMins(b))} (${hoursWords(heldMins(b))})`)),
     row("Guests", String(b.guests)),
     row("Name", esc(`${b.first} ${b.last}`)),
     row("Phone", `<a href="tel:${esc(b.phone.replace(/[^\d+]/g, ""))}" style="color:#ecd49c">${esc(b.phone)}</a>`),
@@ -274,6 +328,7 @@ export async function sendBookingEmails(env: MailEnv, raw: Record<string, unknow
     occasion: clip(raw.occasion, 30),
     notes: clip(raw.notes, 600),
     newsletter: !!raw.newsletter,
+    duration: Number(raw.duration) || 120,
   };
   const send = (payload: Record<string, unknown>) => sendEmail(env, payload);
   const g = guestEmail(b, env.PUBLIC_SITE, cancelUrl, deposit);

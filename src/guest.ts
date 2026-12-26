@@ -56,7 +56,7 @@ export async function cancelUrl(env: GuestEnv, db: DB, ref: string, email: unkno
 
 export const asBooked = (b: Booking): Booked => ({
   ref: b.ref, date: b.date, time: b.time, guests: b.guests, first: b.first, last: b.last, email: b.email, phone: b.phone,
-  occasion: b.occasion, notes: b.notes, newsletter: !!b.newsletter,
+  occasion: b.occasion, notes: b.notes, newsletter: !!b.newsletter, duration: b.duration,
 });
 
 /* ------------------------------------------------------------- cancel page */
