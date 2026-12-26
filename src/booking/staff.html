@@ -1017,7 +1017,7 @@ function flash(id) { setTimeout(() => { const el = $(`.bk[data-id="${id}"]`); if
 /* ---------- slot */
 function openSlot(t) {
   const d = S.day; const s = d.slots.find(x => x.time === t); if (!s) return;
-  const dflt = d.settings.slotCovers;
+  const dflt = (d.settings.timeLimits || {})[t] ?? d.settings.slotCovers;
   let v = s.limit;
   const people = d.bookings.filter(b => b.time === t && ['booked', 'seated', 'finished'].includes(b.status));
   const sh = openSheet({
@@ -1140,9 +1140,8 @@ async function openSettings() {
       <div class="sect"><h3>Closed every week</h3><div class="wk" id="sWk">${idx.map((d, i) => `<button type="button" data-d="${d}" aria-pressed="${s.closedWeekdays.includes(d)}">${days[i]}</button>`).join('')}</div><span class="hint">Highlighted days are closed to online bookings. Use the day panel to open one specific date.</span></div>
       <div class="sect"><h3>Booking times</h3><div id="sSvc" style="display:grid;gap:10px">${s.services.map(x => `<div class="row2" data-svc><input class="inp" value="${esc(x.name)}" aria-label="Service name"><input class="inp" value="${esc(x.times.join(', '))}" aria-label="Times"></div>`).join('')}</div>
         <button type="button" class="btn btn--line btn--sm" id="sAddSvc" style="justify-self:start">${icon('plus')}Add a service</button><span class="hint">Times guests can pick, separated by commas, e.g. 12:00, 12:30, 13:00. Clear a row to remove it.</span></div>
-      <div class="sect"><h3>Evening sittings</h3><div class="wk" id="sSitWk">${idx.map((d, i) => `<button type="button" data-d="${d}" aria-pressed="${(s.sittingDays || []).includes(d)}">${days[i]}</button>`).join('')}</div>
-        <input class="inp" id="sSitTimes" value="${esc((s.sittingTimes || []).join(', '))}" aria-label="Sitting times">
-        <span class="hint">On highlighted days the website only offers these times from 5pm, so every table can be sold twice (e.g. 18:00, 20:00). Lunch is unchanged, and you can still book any time here on the tablet. Turn every day off to sell any time.</span></div>
+      <div class="sect"><h3>Guests per half-hour</h3><div id="sTL" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(92px,1fr));gap:8px">${[...new Set(s.services.flatMap(x => x.times))].sort().map(t => `<label class="field" style="gap:4px"><span class="lbl">${t}</span><input class="inp" inputmode="numeric" data-tl="${t}" value="${(s.timeLimits || {})[t] ?? ''}" placeholder="${s.slotCovers}"></label>`).join('')}</div>
+        <span class="hint">Most guests who can start at each time online, every day. Leave a box empty to use "Covers per time slot". From the covers maths: 18:30, 19:00 and 19:30 at 8 each leave most tables free to be sold twice, around 18:00 and 20:00.</span></div>
       <div class="sect"><h3>This tablet</h3>
         <label class="switch"><span><b>Chime for new online bookings</b><span>Plays when a booking arrives from the website.</span></span><input type="checkbox" id="pSound" ${S.prefs.sound ? 'checked' : ''}></label>
         <label class="switch"><span><b>Keep screen awake</b><span>Stops the tablet going to sleep while this page is open.</span></span><input type="checkbox" id="pAwake" ${S.prefs.awake ? 'checked' : ''}></label>
@@ -1164,7 +1163,6 @@ async function openSettings() {
   });
   $$('[data-step]', sh).forEach(x => x.addEventListener('click', () => { const i = $('#' + x.dataset.for, sh); i.value = Math.max(+i.dataset.min, Math.min(+i.dataset.max, (+i.value || 0) + +x.dataset.step)); }));
   $('#sWk', sh).addEventListener('click', e => { const b = e.target.closest('[data-d]'); if (b) b.setAttribute('aria-pressed', String(b.getAttribute('aria-pressed') !== 'true')); });
-  $('#sSitWk', sh).addEventListener('click', e => { const b = e.target.closest('[data-d]'); if (b) b.setAttribute('aria-pressed', String(b.getAttribute('aria-pressed') !== 'true')); });
   $('#sAddTable', sh).addEventListener('click', () => { $('#sTables', sh).insertAdjacentHTML('beforeend', tableRow({ name: '', seats: 2, area: '', join: '' })); $('#sTables .trow:last-child input', sh).focus(); });
   $('#sTables', sh).addEventListener('click', e => { const x = e.target.closest('[data-rm]'); if (x) x.closest('.trow').remove(); });
   $('#sAddSvc', sh).addEventListener('click', () => $('#sSvc', sh).insertAdjacentHTML('beforeend', '<div class="row2" data-svc><input class="inp" placeholder="Name, e.g. Afternoon tea" aria-label="Service name"><input class="inp" placeholder="15:00, 15:30" aria-label="Times"></div>'));
@@ -1213,8 +1211,7 @@ async function openSettings() {
       online: $('#sOnline', sh).checked, slotCovers: +$('#sCovers', sh).value, capacity: +$('#sCap', sh).value, duration: +$('#sDur', sh).value,
       maxOnline: +$('#sMax', sh).value, daysAhead: +$('#sAhead', sh).value, minNotice: +$('#sNotice', sh).value,
       closedWeekdays: $$('#sWk [aria-pressed="true"]', sh).map(b => +b.dataset.d), services,
-      sittingDays: $$('#sSitWk [aria-pressed="true"]', sh).map(b => +b.dataset.d),
-      sittingTimes: ($('#sSitTimes', sh).value.match(/\d{1,2}[:.]\d{2}/g) || []).map(x => { const [h, m] = x.split(/[:.]/); return `${h.padStart(2, '0')}:${m}`; }),
+      timeLimits: Object.fromEntries($$('[data-tl]', sh).filter(i => i.value.trim() !== '').map(i => [i.dataset.tl, Math.max(0, Math.round(+i.value || 0))])),
       reminders: $('#sRemind', sh).checked,
       depositFrom: +$('#sDepFrom', sh).value, depositPerHead: +$('#sDepPer', sh).value, depositHours: +$('#sDepHrs', sh).value,
       tables: $$('#sTables .trow', sh).map(r => { const [n, st, a, j] = $$('input', r); return { name: n.value.trim(), seats: +st.value || 0, area: a.value.trim(), join: j.value.trim() }; }).filter(t => t.name && t.seats > 0)
