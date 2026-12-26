@@ -284,7 +284,7 @@ export type Check = { ok: boolean; reason?: "slot" | "seats" | "tables"; covers:
  * that a real table (or tables from one join group) is free for the whole table time.
  * `paper` is the day's bookings with tables pencilled in (see onPaper); pass it when checking many times on one day.
  */
-export function checkSlot(s: Settings, bookings: Booking[], limits: Map<string, number>, time: string, guests: number, exclude?: number, paper?: Booking[]): Check {
+export function checkSlot(s: Settings, bookings: Booking[], limits: Map<string, number>, time: string, guests: number, exclude?: number, paper?: Booking[], turns = false): Check {
   const T = toMins(time);
   let covers = 0;
   for (const b of bookings) if (b.id !== exclude && b.time === time && COUNTS_COVERS.has(b.status)) covers += b.guests;
@@ -296,7 +296,7 @@ export function checkSlot(s: Settings, bookings: Booking[], limits: Map<string, 
   const out: Check = { ok: true, covers, limit, peak, capacity: s.capacity };
   if (covers + guests > limit) Object.assign(out, { ok: false, reason: "slot" });
   else if (peak + guests > s.capacity) Object.assign(out, { ok: false, reason: "seats" });
-  else if (guests > 0 && s.tables.length && !tableFree(s, paper ?? onPaper(s, bookings, exclude), time, guests))
+  else if (guests > 0 && s.tables.length && !tableFree(s, paper ?? onPaper(s, bookings, exclude), time, guests, turns))
     Object.assign(out, { ok: false, reason: "tables" });
   return out;
 }
@@ -322,6 +322,37 @@ function busyTables(bookings: Booking[], start: number, dur: number, exclude?: n
     if (b.mins < start + dur && b.mins + b.duration > start) for (const t of splitTables(b.table_no)) busy.add(lc(t));
   }
   return busy;
+}
+
+/** From this time (minutes after midnight) online bookings keep each table on a strict two-hour rhythm. */
+export const TURNS_FROM = 17 * 60;
+
+/**
+ * Evening turns: tables an online booking may NOT take at `start`, because it would cost that table a turn.
+ * A table with no evening bookings yet is free to take any time (its first booking sets its rhythm).
+ * Otherwise the start must line up with the booking before it (ending exactly then, or whole table times earlier)
+ * or with the booking after it (starting exactly when this one ends, or whole table times later).
+ * e.g. table booked 19:00-21:00: 17:00 and 21:00 stay on offer, 17:30 and 21:30 do not.
+ */
+function turnsOff(bookings: Booking[], start: number, dur: number, exclude?: number): Set<string> {
+  const ranges = new Map<string, { a: number; z: number }[]>();
+  for (const b of bookings) {
+    if (b.id === exclude || !HOLDS_SEATS.has(b.status) || !b.table_no || b.mins + b.duration <= TURNS_FROM) continue;
+    for (const t of splitTables(b.table_no)) {
+      const k = lc(t);
+      if (!ranges.has(k)) ranges.set(k, []);
+      ranges.get(k)!.push({ a: b.mins, z: b.mins + b.duration });
+    }
+  }
+  const off = new Set<string>();
+  for (const [k, list] of ranges) {
+    const before = list.filter((r) => r.z <= start).sort((x, y) => y.z - x.z)[0];
+    const after = list.filter((r) => r.a >= start + dur).sort((x, y) => x.a - y.a)[0];
+    const okBefore = !!before && (start - before.z) % dur === 0;
+    const okAfter = !!after && (after.a - start - dur) % dur === 0;
+    if (!okBefore && !okAfter) off.add(k);
+  }
+  return off;
 }
 
 /**
@@ -356,14 +387,16 @@ function packFit(bookings: Booking[], start: number, dur: number, exclude?: numb
  * Smallest fit first; then tables that turn back to back, then tables that leave no unsellable gap;
  * then fewest seats left empty, fewest tables, and tables next to each other in the list.
  * Returns "" when nothing on the floor fits; the booking still stands and staff seat it by hand.
+ * `turns`: online bookings from TURNS_FROM keep each table on its two-hour rhythm (staff and pencilled bookings don't).
  */
-export function pickTables(s: Settings, bookings: Booking[], time: string, guests: number, duration: number, exclude?: number): string {
+export function pickTables(s: Settings, bookings: Booking[], time: string, guests: number, duration: number, exclude?: number, turns = false): string {
   if (!s.tables.length) return "";
   const T = toMins(time);
   const busy = busyTables(bookings, T, duration, exclude);
+  const off = turns && T >= TURNS_FROM ? turnsOff(bookings, T, duration, exclude) : new Set<string>();
   const pk = packFit(bookings, T, duration, exclude);
   const order = new Map(s.tables.map((t, i) => [lc(t.name), i]));
-  const free = s.tables.filter((t) => !busy.has(lc(t.name)));
+  const free = s.tables.filter((t) => !busy.has(lc(t.name)) && !off.has(lc(t.name)));
   const away = (t: Table) => (pk.touch.has(lc(t.name)) ? 0 : pk.strand.has(lc(t.name)) ? 2 : 1);
   const single = free
     .filter((t) => t.seats >= guests)
@@ -409,13 +442,15 @@ export function onPaper(s: Settings, bookings: Booking[], exclude?: number): Boo
 // The answer depends only on which tables are taken and the party size, so work each layout out once per request.
 const fitCache = new WeakMap<Settings, Map<string, boolean>>();
 /** Is a table (or pushed-together tables) free for `guests` for the whole table time from `time`? */
-function tableFree(s: Settings, paper: Booking[], time: string, guests: number): boolean {
-  const busy = busyTables(paper, toMins(time), s.duration);
+function tableFree(s: Settings, paper: Booking[], time: string, guests: number, turns = false): boolean {
+  const T = toMins(time);
+  const busy = busyTables(paper, T, s.duration);
+  if (turns && T >= TURNS_FROM) for (const k of turnsOff(paper, T, s.duration)) busy.add(k);
   const key = `${guests}|${[...busy].sort().join(",")}`;
   let memo = fitCache.get(s);
   if (!memo) fitCache.set(s, (memo = new Map()));
   let fits = memo.get(key);
-  if (fits === undefined) memo.set(key, (fits = pickTables(s, paper, time, guests, s.duration) !== ""));
+  if (fits === undefined) memo.set(key, (fits = pickTables(s, paper, time, guests, s.duration, undefined, turns) !== ""));
   return fits;
 }
 
@@ -440,7 +475,8 @@ export async function autoTable(db: DB, id: number): Promise<string> {
   const b = await db.prepare(`SELECT ${PUBLIC_COLS} FROM bookings WHERE id = ?1`).bind(id).first<Booking>();
   if (!b || b.table_no || !HOLDS_SEATS.has(b.status)) return b?.table_no ?? "";
   const s = await getSettings(db);
-  const pick = pickTables(s, onPaper(s, await dayBookings(db, b.date), b.id), b.time, b.guests, b.duration, b.id);
+  const paper = onPaper(s, await dayBookings(db, b.date), b.id);
+  const pick = (b.source === "online" && pickTables(s, paper, b.time, b.guests, b.duration, b.id, true)) || pickTables(s, paper, b.time, b.guests, b.duration, b.id);
   if (pick) await db.prepare("UPDATE bookings SET table_no = ?2, updated_at = ?3 WHERE id = ?1 AND table_no = ''").bind(id, pick, stamp()).run();
   return pick;
 }
@@ -481,7 +517,7 @@ function timesFor(s: Settings, date: string, guests: number, rules: DayRules, bo
     name: sv.name,
     times: sv.times.map((t) => {
       const open = toMins(t) >= cutoff;
-      const ok = open && checkSlot(s, bookings, rules.limits, t, guests, undefined, paper).ok;
+      const ok = open && checkSlot(s, bookings, rules.limits, t, guests, undefined, paper, true).ok;
       // Turned off on the tablet ("blocked online"): the website still shows it and asks the guest to call.
       const call = open && !ok && rules.limits.get(t) === 0;
       return { time: t, ok, call };
@@ -513,7 +549,7 @@ function dayHasRoom(s: Settings, date: string, guests: number, limits: Map<strin
   for (const sv of s.services)
     for (const t of sv.times) {
       if (toMins(t) < cutoff) continue;
-      if (limits.get(t) === 0 || checkSlot(s, bookings, limits, t, guests, undefined, paper).ok) return true;
+      if (limits.get(t) === 0 || checkSlot(s, bookings, limits, t, guests, undefined, paper, true).ok) return true;
     }
   return false;
 }
@@ -626,7 +662,7 @@ export async function createOnline(db: DB, input: Row, ipHash: string) {
 
   if (s.tables.length) {
     const day = await dayBookings(db, date);
-    if (!pickTables(s, onPaper(s, day), time, guests, s.duration))
+    if (!pickTables(s, onPaper(s, day), time, guests, s.duration, undefined, true))
       return fail(409, "full", "Sorry, that time has just been taken. Please pick another.", { services: timesFor(s, date, guests, rules, day) });
   }
 
