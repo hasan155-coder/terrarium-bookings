@@ -1140,6 +1140,8 @@ async function openSettings() {
       <div class="sect"><h3>Closed every week</h3><div class="wk" id="sWk">${idx.map((d, i) => `<button type="button" data-d="${d}" aria-pressed="${s.closedWeekdays.includes(d)}">${days[i]}</button>`).join('')}</div><span class="hint">Highlighted days are closed to online bookings. Use the day panel to open one specific date.</span></div>
       <div class="sect"><h3>Booking times</h3><div id="sSvc" style="display:grid;gap:10px">${s.services.map(x => `<div class="row2" data-svc><input class="inp" value="${esc(x.name)}" aria-label="Service name"><input class="inp" value="${esc(x.times.join(', '))}" aria-label="Times"></div>`).join('')}</div>
         <button type="button" class="btn btn--line btn--sm" id="sAddSvc" style="justify-self:start">${icon('plus')}Add a service</button><span class="hint">Times guests can pick, separated by commas, e.g. 12:00, 12:30, 13:00. Clear a row to remove it.</span></div>
+      <div class="sect"><h3>Last online booking</h3><div id="sLO" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(92px,1fr));gap:8px">${idx.map((d, i) => `<label class="field" style="gap:4px"><span class="lbl">${days[i]}</span><input class="inp" inputmode="numeric" data-lo="${d}" value="${(s.lastOnline || {})[d] ?? ''}" placeholder="Last"></label>`).join('')}</div>
+        <span class="hint">Latest time guests can book online that day, e.g. 20:00. Later times still show on the website and open the "please call us" window. Leave empty to sell up to the last time.</span></div>
       <div class="sect"><h3>Guests per half-hour</h3><div id="sTL" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(92px,1fr));gap:8px">${[...new Set(s.services.flatMap(x => x.times))].sort().map(t => `<label class="field" style="gap:4px"><span class="lbl">${t}</span><input class="inp" inputmode="numeric" data-tl="${t}" value="${(s.timeLimits || {})[t] ?? ''}" placeholder="${s.slotCovers}"></label>`).join('')}</div>
         <span class="hint">Most guests who can start at each time online, every day. Leave a box empty to use "Covers per time slot". From the covers maths: 18:30, 19:00 and 19:30 at 8 each leave most tables free to be sold twice, around 18:00 and 20:00.</span></div>
       <div class="sect"><h3>This tablet</h3>
@@ -1211,6 +1213,7 @@ async function openSettings() {
       online: $('#sOnline', sh).checked, slotCovers: +$('#sCovers', sh).value, capacity: +$('#sCap', sh).value, duration: +$('#sDur', sh).value,
       maxOnline: +$('#sMax', sh).value, daysAhead: +$('#sAhead', sh).value, minNotice: +$('#sNotice', sh).value,
       closedWeekdays: $$('#sWk [aria-pressed="true"]', sh).map(b => +b.dataset.d), services,
+      lastOnline: Object.fromEntries($$('[data-lo]', sh).map(i => [i.dataset.lo, (i.value.match(/^\s*(\d{1,2})[:.](\d{2})\s*$/) || []).slice(1)]).filter(([, hm]) => hm.length).map(([d, [h, m]]) => [d, `${h.padStart(2, '0')}:${m}`])),
       timeLimits: Object.fromEntries($$('[data-tl]', sh).filter(i => i.value.trim() !== '').map(i => [i.dataset.tl, Math.max(0, Math.round(+i.value || 0))])),
       reminders: $('#sRemind', sh).checked,
       depositFrom: +$('#sDepFrom', sh).value, depositPerHead: +$('#sDepPer', sh).value, depositHours: +$('#sDepHrs', sh).value,

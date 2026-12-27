@@ -32,6 +32,7 @@ export type Settings = {
   depositPerHead: number; // deposit per guest, in pounds
   depositHours: number; // cancel at least this many hours before to have the deposit refunded
   timeLimits: Record<string, number>; // standard online limit for particular times, every day (e.g. 19:00: 8); other times use slotCovers
+  lastOnline: Record<string, string>; // latest time bookable online, by weekday ("0" = Sunday); later times ask guests to call
 };
 
 const range = (fromH: number, toH: number) => {
@@ -56,6 +57,8 @@ export const DEFAULTS: Settings = {
   // Chosen by the owner on 26 Dec 2026 from the covers maths: keeping 18:30, 19:00 and 19:30 to 8 guests each leaves most
   // tables free to be sold twice (around 18:00 and 20:00), about 7 more guests on a busy night and nothing lost on quiet ones.
   timeLimits: { "18:30": 8, "19:00": 8, "19:30": 8 },
+  // Owner, 27 Dec 2026: on Sundays the last online booking is 20:00; 20:30 and 21:00 still show and ask guests to call.
+  lastOnline: { "0": "20:00" },
   // A starting layout for 40 seats: replace it with the real tables in Settings.
   tables: [
     ...[1, 2, 3, 4].map((n) => ({ name: String(n), seats: 2, area: "Window", join: "A" })),
@@ -94,6 +97,12 @@ export function isDate(d: unknown): d is string {
 export function weekday(d: string): number {
   const [y, m, dd] = d.split("-").map(Number);
   return new Date(Date.UTC(y, m - 1, dd)).getUTCDay();
+}
+
+/** Later than the last online time for that weekday: shown on the website, but guests are asked to call. */
+export function phoneOnly(s: Settings, date: string, t: string): boolean {
+  const last = s.lastOnline[String(weekday(date))];
+  return !!last && toMins(t) > toMins(last);
 }
 export function addDays(d: string, n: number): string {
   const [y, m, dd] = d.split("-").map(Number);
@@ -181,6 +190,12 @@ export function cleanSettings(input: unknown): Settings {
               .map(([t, v]) => [t, int(v, 0, 500, DEFAULTS.slotCovers)]),
           )
         : { ...DEFAULTS.timeLimits },
+    lastOnline:
+      s.lastOnline && typeof s.lastOnline === "object" && !Array.isArray(s.lastOnline)
+        ? Object.fromEntries(
+            Object.entries(s.lastOnline as Record<string, unknown>).filter(([d, t]) => /^[0-6]$/.test(d) && isTime(t)) as [string, string][],
+          )
+        : { ...DEFAULTS.lastOnline },
   };
 }
 
@@ -495,9 +510,11 @@ function timesFor(s: Settings, date: string, guests: number, rules: DayRules, bo
     name: sv.name,
     times: sv.times.map((t) => {
       const open = toMins(t) >= cutoff;
-      const ok = open && checkSlot(s, bookings, rules.limits, t, guests, undefined, paper).ok;
-      // Turned off on the tablet ("blocked online"): the website still shows it and asks the guest to call.
-      const call = open && !ok && rules.limits.get(t) === 0;
+      const phone = phoneOnly(s, date, t);
+      const ok = open && !phone && checkSlot(s, bookings, rules.limits, t, guests, undefined, paper).ok;
+      // Turned off on the tablet ("blocked online"), or after that weekday's last online time:
+      // the website still shows it and asks the guest to call.
+      const call = open && !ok && (phone || rules.limits.get(t) === 0);
       return { time: t, ok, call };
     }),
   })).filter((sv) => sv.times.length);
@@ -527,7 +544,7 @@ function dayHasRoom(s: Settings, date: string, guests: number, limits: Map<strin
   for (const sv of s.services)
     for (const t of sv.times) {
       if (toMins(t) < cutoff) continue;
-      if (limits.get(t) === 0 || checkSlot(s, bookings, limits, t, guests, undefined, paper).ok) return true;
+      if (limits.get(t) === 0 || phoneOnly(s, date, t) || checkSlot(s, bookings, limits, t, guests, undefined, paper).ok) return true;
     }
   return false;
 }
@@ -612,6 +629,8 @@ export async function createOnline(db: DB, input: Row, ipHash: string) {
   const occasion = str(input.occasion, 30), notes = str(input.notes, 600);
   if (!isDate(date)) return fail(400, "bad_date", "Please choose a date.");
   if (!isTime(time) || !allTimes(s).includes(time)) return fail(400, "bad_time", "Please choose a time.");
+  if (isDate(date) && phoneOnly(s, date, time))
+    return fail(409, "phone", `Please call the restaurant on 01829 863469 to book ${time}.`, { services: [] });
   if (!Number.isInteger(guests) || guests < 1) return fail(400, "bad_guests", "Please choose how many guests.");
   if (guests > s.maxOnline) return fail(400, "party_size", `For more than ${s.maxOnline} guests, please call us.`);
   if (!first || !last) return fail(400, "bad_name", "Please add your first and last name.");
