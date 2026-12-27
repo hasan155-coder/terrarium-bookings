@@ -709,12 +709,12 @@ function renderRail() {
   for (const s of d.slots) { let g = groups[groups.length - 1]; if (!g || g.name !== s.service) groups.push(g = { name: s.service, slots: [] }); g.slots.push(s); }
   let nowMarked = false;
   const col = s => {
-    const full = s.limit > 0 && s.covers >= s.limit, blocked = s.limit === 0, phone = !!s.phone;
+    const full = s.limit > 0 && s.covers >= s.limit, blocked = s.limit === 0, phone = !!s.phone, early = !!s.early;
     const pct = cap ? Math.min(100, Math.round(s.held / cap * 100)) : 0;
     const past = isToday && toMins(s.time) + 30 <= now.mins;
     let isNow = false; if (isToday && !nowMarked && toMins(s.time) + 30 > now.mins) { isNow = true; nowMarked = true; }
-    return `<button class="col${full && !phone ? ' is-full' : ''}${blocked || phone ? ' is-blocked' : ''}${isNow ? ' is-now' : ''}${past ? ' is-past' : ''}" data-time="${s.time}" aria-label="${s.time}: ${s.covers} covers, ${phone ? 'phone bookings only' : `limit ${s.limit}`}">
-      <span class="t">${s.time}</span><span class="lim${s.custom ? ' is-custom' : ''}">${phone ? 'Phone' : blocked ? '—' : s.limit}</span>
+    return `<button class="col${full && !phone ? ' is-full' : ''}${blocked || phone || early ? ' is-blocked' : ''}${isNow ? ' is-now' : ''}${past ? ' is-past' : ''}" data-time="${s.time}" aria-label="${s.time}: ${s.covers} covers, ${early ? 'not open for bookings' : phone ? 'phone bookings only' : `limit ${s.limit}`}">
+      <span class="t">${s.time}</span><span class="lim${s.custom ? ' is-custom' : ''}">${early ? 'Closed' : phone ? 'Phone' : blocked ? '—' : s.limit}</span>
       <span class="cov${s.covers ? '' : ' is-zero'}">${s.covers}</span><span class="occ"><i class="${pct >= 100 ? 'is-max' : pct >= 80 ? 'is-high' : ''}" style="--w:${pct}%"></i></span></button>`;
   };
   $('#rail').innerHTML = `<div class="rail-keys"><span></span><span>Limit</span><span>Covers</span><span>Seats</span></div>
@@ -1140,6 +1140,8 @@ async function openSettings() {
       <div class="sect"><h3>Closed every week</h3><div class="wk" id="sWk">${idx.map((d, i) => `<button type="button" data-d="${d}" aria-pressed="${s.closedWeekdays.includes(d)}">${days[i]}</button>`).join('')}</div><span class="hint">Highlighted days are closed to online bookings. Use the day panel to open one specific date.</span></div>
       <div class="sect"><h3>Booking times</h3><div id="sSvc" style="display:grid;gap:10px">${s.services.map(x => `<div class="row2" data-svc><input class="inp" value="${esc(x.name)}" aria-label="Service name"><input class="inp" value="${esc(x.times.join(', '))}" aria-label="Times"></div>`).join('')}</div>
         <button type="button" class="btn btn--line btn--sm" id="sAddSvc" style="justify-self:start">${icon('plus')}Add a service</button><span class="hint">Times guests can pick, separated by commas, e.g. 12:00, 12:30, 13:00. Clear a row to remove it.</span></div>
+      <div class="sect"><h3>First booking</h3><div id="sFO" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(92px,1fr));gap:8px">${idx.map((d, i) => `<label class="field" style="gap:4px"><span class="lbl">${days[i]}</span><input class="inp" inputmode="numeric" data-fo="${d}" value="${(s.firstOnline || {})[d] ?? ''}" placeholder="First"></label>`).join('')}</div>
+        <span class="hint">Earliest time guests can book that day, e.g. 12:00 on days with no breakfast. Earlier times don't show on the website. Leave empty to start from the first time.</span></div>
       <div class="sect"><h3>Last online booking</h3><div id="sLO" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(92px,1fr));gap:8px">${idx.map((d, i) => `<label class="field" style="gap:4px"><span class="lbl">${days[i]}</span><input class="inp" inputmode="numeric" data-lo="${d}" value="${(s.lastOnline || {})[d] ?? ''}" placeholder="Last"></label>`).join('')}</div>
         <span class="hint">Latest time guests can book online that day, e.g. 20:00. Later times still show on the website and open the "please call us" window. Leave empty to sell up to the last time.</span></div>
       <div class="sect"><h3>Guests per half-hour</h3><div id="sTL" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(92px,1fr));gap:8px">${[...new Set(s.services.flatMap(x => x.times))].sort().map(t => `<label class="field" style="gap:4px"><span class="lbl">${t}</span><input class="inp" inputmode="numeric" data-tl="${t}" value="${(s.timeLimits || {})[t] ?? ''}" placeholder="${s.slotCovers}"></label>`).join('')}</div>
@@ -1213,6 +1215,7 @@ async function openSettings() {
       online: $('#sOnline', sh).checked, slotCovers: +$('#sCovers', sh).value, capacity: +$('#sCap', sh).value, duration: +$('#sDur', sh).value,
       maxOnline: +$('#sMax', sh).value, daysAhead: +$('#sAhead', sh).value, minNotice: +$('#sNotice', sh).value,
       closedWeekdays: $$('#sWk [aria-pressed="true"]', sh).map(b => +b.dataset.d), services,
+      firstOnline: Object.fromEntries($$('[data-fo]', sh).map(i => [i.dataset.fo, (i.value.match(/^\s*(\d{1,2})[:.](\d{2})\s*$/) || []).slice(1)]).filter(([, hm]) => hm.length).map(([d, [h, m]]) => [d, `${h.padStart(2, '0')}:${m}`])),
       lastOnline: Object.fromEntries($$('[data-lo]', sh).map(i => [i.dataset.lo, (i.value.match(/^\s*(\d{1,2})[:.](\d{2})\s*$/) || []).slice(1)]).filter(([, hm]) => hm.length).map(([d, [h, m]]) => [d, `${h.padStart(2, '0')}:${m}`])),
       timeLimits: Object.fromEntries($$('[data-tl]', sh).filter(i => i.value.trim() !== '').map(i => [i.dataset.tl, Math.max(0, Math.round(+i.value || 0))])),
       reminders: $('#sRemind', sh).checked,

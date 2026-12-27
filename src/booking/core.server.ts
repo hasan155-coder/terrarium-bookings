@@ -33,6 +33,7 @@ export type Settings = {
   depositHours: number; // cancel at least this many hours before to have the deposit refunded
   timeLimits: Record<string, number>; // standard online limit for particular times, every day (e.g. 19:00: 8); other times use slotCovers
   lastOnline: Record<string, string>; // latest time bookable online, by weekday ("0" = Sunday); later times ask guests to call
+  firstOnline: Record<string, string>; // earliest time bookable that weekday (e.g. no breakfast); earlier times are not offered
 };
 
 const range = (fromH: number, toH: number) => {
@@ -59,6 +60,8 @@ export const DEFAULTS: Settings = {
   timeLimits: { "18:30": 8, "19:00": 8, "19:30": 8 },
   // Owner, 27 Dec 2026: on Sundays and Mondays the last online booking is 20:00; 20:30 and 21:00 still show and ask guests to call.
   lastOnline: { "0": "20:00", "1": "20:00" },
+  // Owner, 27 Dec 2026: from 1 Jan 2027 no breakfast on Mondays, Wednesdays and Thursdays; the first booking is 12:00.
+  firstOnline: { "1": "12:00", "3": "12:00", "4": "12:00" },
   // A starting layout for 40 seats: replace it with the real tables in Settings.
   tables: [
     ...[1, 2, 3, 4].map((n) => ({ name: String(n), seats: 2, area: "Window", join: "A" })),
@@ -97,6 +100,15 @@ export function isDate(d: unknown): d is string {
 export function weekday(d: string): number {
   const [y, m, dd] = d.split("-").map(Number);
   return new Date(Date.UTC(y, m - 1, dd)).getUTCDay();
+}
+
+// The weekday first-booking times start after New Year's Eve 2026 (breakfast runs as normal until then).
+const FIRST_ONLINE_FROM = "2027-01-01";
+/** Earlier than the first booking time for that weekday (e.g. breakfast not served): not offered at all. */
+export function beforeFirst(s: Settings, date: string, t: string): boolean {
+  if (date < FIRST_ONLINE_FROM) return false;
+  const first = s.firstOnline[String(weekday(date))];
+  return !!first && toMins(t) < toMins(first);
 }
 
 /** Later than the last online time for that weekday: shown on the website, but guests are asked to call. */
@@ -196,6 +208,12 @@ export function cleanSettings(input: unknown): Settings {
             Object.entries(s.lastOnline as Record<string, unknown>).filter(([d, t]) => /^[0-6]$/.test(d) && isTime(t)) as [string, string][],
           )
         : { ...DEFAULTS.lastOnline },
+    firstOnline:
+      s.firstOnline && typeof s.firstOnline === "object" && !Array.isArray(s.firstOnline)
+        ? Object.fromEntries(
+            Object.entries(s.firstOnline as Record<string, unknown>).filter(([d, t]) => /^[0-6]$/.test(d) && isTime(t)) as [string, string][],
+          )
+        : { ...DEFAULTS.firstOnline },
   };
 }
 
@@ -524,7 +542,7 @@ function timesFor(s: Settings, date: string, guests: number, rules: DayRules, bo
   const paper = onPaper(s, bookings);
   return s.services.map((sv) => ({
     name: sv.name,
-    times: sv.times.map((t) => {
+    times: sv.times.filter((t) => !beforeFirst(s, date, t)).map((t) => {
       const open = toMins(t) >= cutoff;
       const phone = phoneOnly(s, date, t);
       const ok = open && !phone && checkSlot(s, bookings, rules.limits, t, guests, undefined, paper).ok;
@@ -559,7 +577,7 @@ function dayHasRoom(s: Settings, date: string, guests: number, limits: Map<strin
   const paper = onPaper(s, bookings);
   for (const sv of s.services)
     for (const t of sv.times) {
-      if (toMins(t) < cutoff) continue;
+      if (toMins(t) < cutoff || beforeFirst(s, date, t)) continue;
       if (limits.get(t) === 0 || phoneOnly(s, date, t) || checkSlot(s, bookings, limits, t, guests, undefined, paper).ok) return true;
     }
   return false;
@@ -645,6 +663,8 @@ export async function createOnline(db: DB, input: Row, ipHash: string) {
   const occasion = str(input.occasion, 30), notes = str(input.notes, 600);
   if (!isDate(date)) return fail(400, "bad_date", "Please choose a date.");
   if (!isTime(time) || !allTimes(s).includes(time)) return fail(400, "bad_time", "Please choose a time.");
+  if (isDate(date) && beforeFirst(s, date, time))
+    return fail(409, "first", `Our first booking that day is ${s.firstOnline[String(weekday(date))]}. Please choose a later time.`, { services: [] });
   if (isDate(date) && phoneOnly(s, date, time))
     return fail(409, "phone", `Please call the restaurant on 01829 863469 to book ${time}.`, { services: [] });
   if (!Number.isInteger(guests) || guests < 1) return fail(400, "bad_guests", "Please choose how many guests.");
@@ -744,6 +764,7 @@ export async function staffDay(db: DB, date: string) {
       limit: c.limit,
       custom: rules.limits.has(t),
       phone: phoneOnly(s, date, t), // after that weekday's last online time: guests are asked to call
+      early: beforeFirst(s, date, t), // before that weekday's first booking time (e.g. no breakfast)
       held: heldAt(bookings, T),
       bookings: bookings.filter((b) => b.time === t && COUNTS_COVERS.has(b.status)).length,
     };
