@@ -57,8 +57,8 @@ export const DEFAULTS: Settings = {
   // Chosen by the owner on 26 Dec 2026 from the covers maths: keeping 18:30, 19:00 and 19:30 to 8 guests each leaves most
   // tables free to be sold twice (around 18:00 and 20:00), about 7 more guests on a busy night and nothing lost on quiet ones.
   timeLimits: { "18:30": 8, "19:00": 8, "19:30": 8 },
-  // Owner, 27 Dec 2026: on Sundays the last online booking is 20:00; 20:30 and 21:00 still show and ask guests to call.
-  lastOnline: { "0": "20:00" },
+  // Owner, 27 Dec 2026: on Sundays and Mondays the last online booking is 20:00; 20:30 and 21:00 still show and ask guests to call.
+  lastOnline: { "0": "20:00", "1": "20:00" },
   // A starting layout for 40 seats: replace it with the real tables in Settings.
   tables: [
     ...[1, 2, 3, 4].map((n) => ({ name: String(n), seats: 2, area: "Window", join: "A" })),
@@ -206,6 +206,7 @@ export function cleanSettings(input: unknown): Settings {
 //  - the most guests starting in one time slot is lifted to the seat count (the kitchen can take it), so free tables decide
 // Each change is made only if the value is still the old one. The tablet can change any of it afterwards.
 const SETUP_MARK = "setup_2026_12_26";
+const MONDAY_MARK = "last_online_monday_2026_12_27";
 let setupChecked = false;
 export async function applySetup(db: DB) {
   if (setupChecked) return;
@@ -226,6 +227,21 @@ export async function applySetup(db: DB) {
     }
     await saveSettings(db, next);
     await db.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES (?1, ?2)").bind(SETUP_MARK, new Date().toISOString()).run();
+  }
+  // 27 Dec 2026: Mondays get the same 20:00 last online booking as Sundays (only if Monday has no time set yet).
+  const mondayDone = await db.prepare("SELECT 1 AS x FROM settings WHERE key = ?1").bind(MONDAY_MARK).first();
+  if (!mondayDone) {
+    const row = await db.prepare("SELECT value FROM settings WHERE key = 'booking'").first<{ value: string }>();
+    let saved: Record<string, unknown> = {};
+    try {
+      saved = row ? JSON.parse(row.value) : {};
+    } catch {}
+    const next = cleanSettings({ ...DEFAULTS, ...saved });
+    if (!next.lastOnline["1"]) {
+      next.lastOnline = { ...next.lastOnline, "1": "20:00" };
+      await saveSettings(db, next);
+    }
+    await db.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES (?1, ?2)").bind(MONDAY_MARK, new Date().toISOString()).run();
   }
   setupChecked = true;
 }
