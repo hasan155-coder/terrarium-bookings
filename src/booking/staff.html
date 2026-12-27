@@ -709,12 +709,12 @@ function renderRail() {
   for (const s of d.slots) { let g = groups[groups.length - 1]; if (!g || g.name !== s.service) groups.push(g = { name: s.service, slots: [] }); g.slots.push(s); }
   let nowMarked = false;
   const col = s => {
-    const full = s.limit > 0 && s.covers >= s.limit, blocked = s.limit === 0;
+    const full = s.limit > 0 && s.covers >= s.limit, blocked = s.limit === 0, phone = !!s.phone;
     const pct = cap ? Math.min(100, Math.round(s.held / cap * 100)) : 0;
     const past = isToday && toMins(s.time) + 30 <= now.mins;
     let isNow = false; if (isToday && !nowMarked && toMins(s.time) + 30 > now.mins) { isNow = true; nowMarked = true; }
-    return `<button class="col${full ? ' is-full' : ''}${blocked ? ' is-blocked' : ''}${isNow ? ' is-now' : ''}${past ? ' is-past' : ''}" data-time="${s.time}" aria-label="${s.time}: ${s.covers} covers, limit ${s.limit}">
-      <span class="t">${s.time}</span><span class="lim${s.custom ? ' is-custom' : ''}">${blocked ? '—' : s.limit}</span>
+    return `<button class="col${full && !phone ? ' is-full' : ''}${blocked || phone ? ' is-blocked' : ''}${isNow ? ' is-now' : ''}${past ? ' is-past' : ''}" data-time="${s.time}" aria-label="${s.time}: ${s.covers} covers, ${phone ? 'phone bookings only' : `limit ${s.limit}`}">
+      <span class="t">${s.time}</span><span class="lim${s.custom ? ' is-custom' : ''}">${phone ? 'Phone' : blocked ? '—' : s.limit}</span>
       <span class="cov${s.covers ? '' : ' is-zero'}">${s.covers}</span><span class="occ"><i class="${pct >= 100 ? 'is-max' : pct >= 80 ? 'is-high' : ''}" style="--w:${pct}%"></i></span></button>`;
   };
   $('#rail').innerHTML = `<div class="rail-keys"><span></span><span>Limit</span><span>Covers</span><span>Seats</span></div>

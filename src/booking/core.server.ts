@@ -206,7 +206,7 @@ export function cleanSettings(input: unknown): Settings {
 //  - the most guests starting in one time slot is lifted to the seat count (the kitchen can take it), so free tables decide
 // Each change is made only if the value is still the old one. The tablet can change any of it afterwards.
 const SETUP_MARK = "setup_2026_12_26";
-const MONDAY_MARK = "last_online_monday_2026_12_27";
+const MONDAY_MARK = "last_online_monday_2026_12_27b"; // re-applied once: a tablet save had cleared Monday
 let setupChecked = false;
 export async function applySetup(db: DB) {
   if (setupChecked) return;
@@ -743,6 +743,7 @@ export async function staffDay(db: DB, date: string) {
       covers: c.covers,
       limit: c.limit,
       custom: rules.limits.has(t),
+      phone: phoneOnly(s, date, t), // after that weekday's last online time: guests are asked to call
       held: heldAt(bookings, T),
       bookings: bookings.filter((b) => b.time === t && COUNTS_COVERS.has(b.status)).length,
     };
